@@ -140,3 +140,48 @@ func TestTartPlaceEndsTheJobWhenTheLinuxClonesBootIDChanges(t *testing.T) {
 		t.Error("the restarted clone was not deleted")
 	}
 }
+
+// lossyFakeTart is linuxFakeTart whose `tart exec` of the runner script ends,
+// as Tart's does when its connection to the guest agent drops, once the test
+// makes the file lose: the guest process is left as it was, and tart prints its
+// own error on standard error and exits 1.
+func lossyFakeTart() string {
+	return strings.Replace(linuxFakeTart(), `    HOME=$v/home exec "${args[@]}";;`, `    HOME=$v/home "${args[@]}" <&0 &
+    p=$!
+    while kill -0 $p 2>/dev/null; do
+      if [ -e "$MAC_DIR/lose" ]; then
+        echo "Error: unavailable (14): Transport became inactive" >&2
+        exit 1
+      fi
+      sleep 0.05
+    done
+    wait $p;;`, 1)
+}
+
+// Intent (a bug the first real Firstmate lint job on a Linux guest found: the
+// job's tart exec dropped with "Transport became inactive" 106 s into the
+// lint step, the agent called it a normal end, exit 0, and deleted the clone,
+// so GitHub only noticed ten minutes later that the runner was lost). A
+// tart exec that ends because its connection to the guest dropped, while the
+// runner ran and nothing asked it to stop, fails the place and deletes the
+// clone; a runner that ended on its own, or by a stop, is still a normal end.
+func TestTartPlaceFailsWhenTheExecConnectionToTheGuestIsLost(t *testing.T) {
+	m := newTartMac(t)
+	os.WriteFile(filepath.Join(m.dir, "bin", "tart"), []byte(lossyFakeTart()), 0o755)
+	a := m.run("jit-lost", "--provider", "tart", "--place", "linux-lost", "--image", "ghcr.io/cirruslabs/ubuntu:latest", "--guest", "linux",
+		"--tart-network", "isolated", "--boot-timeout", "30", "--guest-check", "1")
+	vm := m.vm(CloneName("linux-lost"))
+	m.eventually("the runner starts in the clone", a, func() bool { return m.pid("runner.pid") > 0 })
+	m.touch("go")
+	m.eventually("the job starts", a, func() bool { return strings.Contains(a.output(), "Running job: build") })
+	m.touch("lose")
+	if code := m.exit(a); code != ExitFailed {
+		t.Fatalf("the agent exited %d, want %d:\n%s", code, ExitFailed, a.output())
+	}
+	if !strings.Contains(a.output(), "lost its connection to the clone") || strings.Contains(a.output(), "place linux-lost finished") {
+		t.Errorf("the agent said:\n%s", a.output())
+	}
+	if exists(vm) {
+		t.Error("the clone was not deleted")
+	}
+}

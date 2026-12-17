@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -301,13 +302,14 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 	}
 	cmd := exec.Command("tart", "exec", "-i", vm, "/bin/bash", "-c", script, "runner-up", guestShare, a.ToolCache)
 	cmd.Stdin = strings.NewReader(jit + "\n")
-	cmd.Stdout, cmd.Stderr = out, out
+	lost := &tartLostWatch{}
+	cmd.Stdout, cmd.Stderr = out, io.MultiWriter(out, lost)
 	// Once tart exec has ended, its output is not waited for.
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("tart exec: %w", err)
 	}
-	waitOrStop(jobCtx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, 30*time.Second)
+	execErr := waitOrStop(jobCtx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, 30*time.Second)
 	select {
 	case <-restarted:
 		return fmt.Errorf("the clone's %s restarted during the job", map[bool]string{true: "Linux", false: "macOS"}[linux])
@@ -320,7 +322,42 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 		}
 	default:
 	}
+	// tart exec also ends when its connection to the guest agent drops, with
+	// its own error and a failure status, though the runner may still run.
+	// That is no end of the job: it fails the place, as a stopped clone does.
+	if execErr != nil && jobCtx.Err() == nil && lost.seen() {
+		return fmt.Errorf("tart exec lost its connection to the clone while the runner ran: %v", execErr)
+	}
 	return nil
+}
+
+// tartLostWatch reads tart exec's standard error for the error tart prints
+// when its connection to the guest agent drops (a gRPC unavailable, code 14,
+// such as "Transport became inactive"). A guest process's own failure status
+// is no such sign: tart passes that on without this error.
+type tartLostWatch struct {
+	mu   sync.Mutex
+	tail string
+	hit  bool
+}
+
+func (w *tartLostWatch) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.tail += string(p)
+	if strings.Contains(w.tail, "Error: unavailable (14)") {
+		w.hit = true
+	}
+	if n := len(w.tail); n > 256 {
+		w.tail = w.tail[n-256:]
+	}
+	return len(p), nil
+}
+
+func (w *tartLostWatch) seen() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.hit
 }
 
 // tart runs tart with args, bounded by two minutes, and returns its output.
