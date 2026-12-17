@@ -64,8 +64,9 @@ type AgentRun struct {
 	Image    string
 	// Switch is the Hyper-V switch a Hyper-V place joins.
 	Switch string
-	// Guest is the system a Hyper-V place's image runs: config.GuestLinux
-	// or config.GuestWindows.
+	// Guest is the system a Hyper-V place's image runs: config.GuestLinux or
+	// config.GuestWindows, Linux when empty. A tart place's image runs macOS
+	// when empty, or config.GuestLinux.
 	Guest string
 	// Network is the Docker network a Docker place's container joins, or
 	// empty for Docker's default bridge.
@@ -195,7 +196,7 @@ func AgentMain(args []string) int {
 	fs.IntVar(&a.DiskGB, "disk-gb", 0, "a KVM place's disk size, 40 GB by default, or the size a tart clone or Hyper-V disk grows to")
 	fs.StringVar(&a.Image, "image", "", "the runner image, a KVM or Hyper-V place's base disk image, the tart image a tart place clones, or the image an Apple container place starts from")
 	fs.StringVar(&a.Switch, "switch", config.DefaultSwitch, "the Hyper-V switch a Hyper-V place joins")
-	fs.StringVar(&a.Guest, "guest", config.GuestLinux, "the system a Hyper-V place's image runs: linux or windows")
+	fs.StringVar(&a.Guest, "guest", "", "the system a place's image runs: linux or windows for a Hyper-V place (linux by default), or linux for a tart place (macOS by default)")
 	fs.StringVar(&a.Network, "network", "", "the Docker network a Docker place's container joins; Docker's default bridge when empty")
 	fs.StringVar(&a.TartNetwork, "tart-network", "", "experimental Tart network mode: isolated, or empty for default NAT")
 	fs.StringVar(&a.ToolCache, "tool-cache", "", "the runner's tool cache: a host place's, kept between jobs (in the place's folder by default), or a folder inside a tart clone")

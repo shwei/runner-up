@@ -69,10 +69,15 @@ func runnerReady() string {
 // in cacheDir after the first download and checked against its published sum
 // on every use.
 func runnerTarball(ctx context.Context, cacheDir string) (string, error) {
+	return runnerTarballFor(ctx, cacheDir, runnerPlatform())
+}
+
+// runnerTarballFor is the same for the release platform named, such as
+// linux-arm64: a tart place's Linux guest runs another system than its Mac.
+func runnerTarballFor(ctx context.Context, cacheDir, platform string) (string, error) {
 	if runnerArchive != "" {
 		return runnerArchive, nil
 	}
-	platform := runnerPlatform()
 	sum, ok := runnerSHA256[platform]
 	if !ok {
 		return "", fmt.Errorf("no runner release for %s/%s", runtime.GOOS, runtime.GOARCH)

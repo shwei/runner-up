@@ -438,7 +438,7 @@ func machineLine(m config.Machine) string {
 	if b.Cores > 0 && total.Cores > b.Cores || b.MemoryMB > 0 && total.MemoryMB > b.MemoryMB {
 		fit = "not all at once"
 	}
-	if tart := countProvider(m, config.ProviderTart); tart > agent.MacOSVMLimit {
+	if tart := countMacOSTart(m); tart > agent.MacOSVMLimit {
 		fit += fmt.Sprintf("; its %d tart places take turns, since macOS runs at most %d VMs at once", tart, agent.MacOSVMLimit)
 	}
 	var counted []string
@@ -452,10 +452,11 @@ func machineLine(m config.Machine) string {
 	return line + ", " + fit + floor
 }
 
-func countProvider(m config.Machine, provider string) int {
+// countMacOSTart counts m's tart places whose clones run macOS.
+func countMacOSTart(m config.Machine) int {
 	n := 0
 	for _, p := range m.Places {
-		if p.Provider == provider {
+		if p.Provider == config.ProviderTart && p.Guest != config.GuestLinux {
 			n++
 		}
 	}

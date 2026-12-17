@@ -116,3 +116,20 @@ func TestMachineAddSetsUpAWindowsMachine(t *testing.T) {
 		}
 	}
 }
+
+// Intent (README, "tart places": a tart place set to a Linux guest clones a
+// Linux image): the agent hears a Linux guest from the coordinator only for a
+// tart place, where it is not the agent's default, and a macOS tart place's
+// command line stays the one agents older than Linux guests read.
+func TestTartPlaceTellsTheAgentItsLinuxGuest(t *testing.T) {
+	cfg := initialSetup(t)
+	head := `runner-up agent run --provider tart --place mac-1 --cores 4 --memory 8192 --boot-timeout ` + strconv.Itoa(cfg.BootTimeoutSeconds) +
+		` --image img --guest-check ` + strconv.Itoa(cfg.GuestCheckSeconds)
+	for guest, want := range map[string]string{"": head, config.GuestLinux: head + " --guest linux"} {
+		p := config.Place{ID: "mac-1", Provider: config.ProviderTart, Cores: 4, MemoryMB: 8192, Image: "img", Guest: guest}
+		argv := coordinator.AgentCommand(winPC, coordinator.RunArgs(cfg, p, "ru-linux")...)
+		if line := argv[len(argv)-1]; line != want {
+			t.Errorf("a %q guest's job runs\n%s\nwant\n%s", guest, line, want)
+		}
+	}
+}

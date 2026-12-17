@@ -217,7 +217,8 @@ type Place struct {
 	// joins; defaultSwitch when empty.
 	Switch string `json:"switch,omitempty"`
 	// Guest is the system a Hyper-V place's images run: GuestLinux when
-	// empty, or GuestWindows.
+	// empty, or GuestWindows. A tart place's image runs macOS when empty, or
+	// GuestLinux.
 	Guest string `json:"guest,omitempty"`
 	// Network is the Docker network a Docker place's containers join (docker
 	// run --network); Docker's default bridge when empty.
@@ -580,11 +581,17 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("place %q: only a Hyper-V place joins a switch", p.ID)
 			}
 			if p.Guest != "" {
-				if p.Provider != ProviderHyperV {
-					return fmt.Errorf("place %q: only a Hyper-V place sets its guest", p.ID)
-				}
-				if p.Guest != GuestLinux && p.Guest != GuestWindows {
-					return fmt.Errorf("place %q: guest must be %s or %s", p.ID, GuestLinux, GuestWindows)
+				switch p.Provider {
+				case ProviderHyperV:
+					if p.Guest != GuestLinux && p.Guest != GuestWindows {
+						return fmt.Errorf("place %q: guest must be %s or %s", p.ID, GuestLinux, GuestWindows)
+					}
+				case ProviderTart:
+					if p.Guest != GuestLinux {
+						return fmt.Errorf("place %q: a tart place's guest must be %s, or unset for macOS", p.ID, GuestLinux)
+					}
+				default:
+					return fmt.Errorf("place %q: only a Hyper-V or tart place sets its guest", p.ID)
 				}
 			}
 			if p.Network != "" && p.Provider != ProviderDocker {

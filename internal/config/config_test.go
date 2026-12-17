@@ -319,7 +319,7 @@ func TestWindowsSetupThatTheShellWouldChangeIsRefused(t *testing.T) {
 // guests, set by its guest): a Hyper-V place takes guest linux or windows,
 // and Linux when it sets none; a guest on another kind of place, or one no
 // Hyper-V place runs, is refused before any job.
-func TestOnlyAHyperVPlaceSetsItsGuest(t *testing.T) {
+func TestOnlyAHyperVOrTartPlaceSetsItsGuest(t *testing.T) {
 	setup := func(p Place) *Config {
 		p.ID, p.Cores, p.MemoryMB, p.Pools = "win-pc-1", 4, 8192, []string{"ru-linux"}
 		cfg := initialSetup(t)
@@ -331,12 +331,27 @@ func TestOnlyAHyperVPlaceSetsItsGuest(t *testing.T) {
 			t.Errorf("a Hyper-V place with guest %q was refused: %v", guest, err)
 		}
 	}
+	// A tart place's clone runs macOS unless its guest is Linux.
+	onMac := func(p Place) *Config {
+		cfg := setup(p)
+		cfg.Machines[0].OS = ""
+		return cfg
+	}
+	for _, guest := range []string{"", GuestLinux} {
+		if err := onMac(Place{Provider: ProviderTart, Image: "ghcr.io/cirruslabs/ubuntu:latest", Guest: guest}).Validate(); err != nil {
+			t.Errorf("a tart place with guest %q was refused: %v", guest, err)
+		}
+	}
+	if err := onMac(Place{Provider: ProviderTart, Image: "ubuntu", Guest: GuestWindows}).Validate(); err == nil ||
+		err.Error() != `place "win-pc-1": a tart place's guest must be linux, or unset for macOS` {
+		t.Errorf("a tart place's Windows guest: validate said %v", err)
+	}
 	for _, tc := range []struct {
 		why  string
 		p    Place
 		want string
 	}{
-		{"an account place", Place{Provider: ProviderAccount, Guest: GuestWindows}, `place "win-pc-1": only a Hyper-V place sets its guest`},
+		{"an account place", Place{Provider: ProviderAccount, Guest: GuestWindows}, `place "win-pc-1": only a Hyper-V or tart place sets its guest`},
 		{"a guest no Hyper-V place runs", Place{Provider: ProviderHyperV, Image: `C:\runner-up\win11.vhdx`, Guest: "Windows 11"},
 			`place "win-pc-1": guest must be linux or windows`},
 	} {

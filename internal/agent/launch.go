@@ -99,6 +99,9 @@ const (
 )
 
 func (tartProvider) launch(a *AgentRun) runnerLaunch {
+	if tartGuestIsLinux(a) {
+		return a.launch(tartGuest+"/fork-guard.sh", tartLinuxGuard)
+	}
 	return a.launch(tartGuest+"/fork-guard.sh", tartGuard)
 }
 

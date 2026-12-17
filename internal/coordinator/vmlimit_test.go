@@ -218,3 +218,39 @@ func TestWaitingJobLogsWhyEachTimeItChanges(t *testing.T) {
 		t.Fatalf("logged %q, want %q then %q", got, want, again)
 	}
 }
+
+// Intent (README, "tart places"): a Linux guest is outside the framework's
+// two-VM limit. Two macOS VMs outside runner-up fill the limit for the Mac's
+// macOS places, and a Linux place still starts its clone; a running Linux
+// place takes none of the two from the macOS places either.
+func TestLinuxTartPlaceIsOutsideTheMacOSVMLimit(t *testing.T) {
+	f := loadFixture(t, "waiting-jobs.json")
+	cfg := oneMac(t.TempDir())
+	places := cfg.Machines[0].Places
+	places[2].Guest = config.GuestLinux
+	h := newHarness(t, cfg, newFakeLauncher(), map[string]*fakeSet{})
+	h.now = f.Now
+	h.svc.VmReader = (&vmsOnMac{vms: []string{"proof-1", "proof-2"}}).read
+	h.feedAsMac(f)
+	if got := h.busyTart(); !slices.Equal(got, []string{"mac-3"}) {
+		t.Fatalf("tart places %v run jobs beside two outside macOS VMs, want only the Linux place mac-3", got)
+	}
+	if _, why := h.svc.PlaceBusy(places[0]); why != "macOS VM limit: 2 of 2 running, outside runner-up: proof-1, proof-2" {
+		t.Fatalf("mac-1 reads %q", why)
+	}
+}
+
+func TestRunningLinuxTartPlaceTakesNoneOfTheTwoMacOSVMs(t *testing.T) {
+	f := loadFixture(t, "waiting-jobs.json")
+	cfg := oneMac(t.TempDir())
+	places := cfg.Machines[0].Places
+	places[0].Guest = config.GuestLinux
+	h := newHarness(t, cfg, newFakeLauncher(), map[string]*fakeSet{})
+	h.now = f.Now
+	h.svc.VmReader = (&vmsOnMac{}).read
+	h.feedAsMac(f)
+	// mac-1 runs Linux; the two macOS places and the third start clones.
+	if got := h.busyTart(); !slices.Equal(got, []string{"mac-1", "mac-2", "mac-3"}) {
+		t.Fatalf("tart places %v run jobs, want all three: a Linux clone is no macOS VM", got)
+	}
+}

@@ -15,10 +15,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kunchenguid/runner-up/internal/config"
 )
 
-// tartProvider runs each job in a new tart clone of the place's macOS image,
-// deleted after the job. The clone sees one folder of its Mac, read-only: the
+// tartProvider runs each job in a new tart clone of the place's image, deleted
+// after the job. The image is macOS, or Linux when the place's guest is
+// config.GuestLinux. The clone sees one folder of its Mac, read-only: the
 // runner's release archive and this program for readings and the fork guard. Its
 // guest agent runs the runner with `tart exec`, which hands it the one-time
 // registration on its input, never in a command line. tart is the program its
@@ -28,6 +31,12 @@ import (
 // once on a Mac. The coordinator counts its own clones and the macOS VMs it
 // did not start (internal/coordinator), and the agent waits for a free one
 // before it clones, in case a VM started since the coordinator last looked.
+// A Linux guest is outside that limit: neither side counts it.
+//
+// A Linux guest cannot run this program, which is a macOS one: it gets
+// Linux's runner archive, and the fork guard runs as the Linux guest program's
+// guard (hyperv-guest.py, as in a Hyper-V or Apple container guest). Its
+// resource reader (agent measure) is the one thing it lacks.
 type tartProvider struct{}
 
 // tartNetwork owns the agent's network and the descriptor passed to Tart.
@@ -57,7 +66,17 @@ func CloneName(place string) string { return "runner-up-" + place }
 const (
 	tartShareName  = "runner-up"
 	tartGuestShare = "/Volumes/My Shared Files/" + tartShareName
+	// A Linux guest mounts every share under one virtiofs mount, where the
+	// image does not already.
+	tartLinuxMount      = "/mnt/shared"
+	tartLinuxGuestShare = tartLinuxMount + "/" + tartShareName
 )
+
+// tartGuestIsLinux says whether a's clone runs Linux.
+func tartGuestIsLinux(a *AgentRun) bool { return a.Guest == config.GuestLinux }
+
+// tartLinuxGuard is the Linux clone's fork guard hook, beside guest.py.
+const tartLinuxGuard = "#!/bin/bash\nexec /usr/bin/python3 \"$(dirname \"$0\")/guest.py\" guard\n"
 
 // tartScript runs in the clone as its guest agent's user. It leaves the
 // registration on stdin for the resource reader and copies the runner and
@@ -83,6 +102,40 @@ cp "$share/runner-up" ` + shellWord(tartGuest+"/runner-up") + `
 chmod 0755 ` + shellWord(tartGuest+"/runner-up") + `
 ` + shellLaunch(l) + `cd "$HOME/actions-runner"
 exec ` + shellWord(tartGuest+"/runner-up") + ` agent measure -- ./run.sh
+`
+}
+
+// tartLinuxScript is tartScript for a Linux clone, run by bash as the guest
+// agent's user, which may use sudo without a password, as on the Cirrus Labs
+// images. It mounts the share if the image has not, waits for it, and unpacks
+// the Linux runner and the guest program, which holds the fork guard. Standard
+// input holds the registration; the script reads it last, just before the runner
+// starts, so no earlier command sees it. Its arguments are the share and the
+// tool cache.
+func tartLinuxScript(l runnerLaunch) string {
+	return `set -eu
+share=$1
+if [ -n "${2:-}" ]; then export RUNNER_TOOL_CACHE="$2"; fi
+mnt=$(dirname "$share")
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+i=0
+until [ -r "$share/runner.tar.gz" ]; do
+  if ! mountpoint -q "$mnt"; then
+    as_root mkdir -p "$mnt"
+    as_root mount -t virtiofs com.apple.virtio-fs.automount "$mnt" || true
+  fi
+  i=$((i+1)); [ "$i" -le 120 ] || { echo "the shared folder never appeared in the clone" >&2; exit 1; }
+  sleep 1
+done
+rm -rf "$HOME/actions-runner" ` + shellWord(tartGuest) + `
+mkdir -p "$HOME/actions-runner" ` + shellWord(tartGuest) + `
+tar xzf "$share/runner.tar.gz" -C "$HOME/actions-runner"
+cp "$share/guest.py" ` + shellWord(tartGuest+"/guest.py") + `
+` + shellLaunch(l) + `/sbin/ldconfig -p 2>/dev/null | grep -q libicuuc || export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+cd "$HOME/actions-runner"
+read -r ` + registrationVar + `
+export ` + registrationVar + `
+exec ./run.sh
 `
 }
 
@@ -116,7 +169,12 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 	if msg := tartReady(); msg != "ok" {
 		return errors.New(msg)
 	}
-	tarball, err := runnerTarball(ctx, filepath.Join(a.StateDir, "cache"))
+	linux := tartGuestIsLinux(a)
+	platform := runnerPlatform()
+	if linux {
+		platform = "linux-" + runnerArch()
+	}
+	tarball, err := runnerTarballFor(ctx, filepath.Join(a.StateDir, "cache"), platform)
 	if err != nil {
 		return err
 	}
@@ -127,13 +185,23 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 	if err := linkOrCopy(tarball, filepath.Join(share, "runner.tar.gz")); err != nil {
 		return err
 	}
-	// The guest uses this program for readings even when the fork guard is off.
-	if err := linkOrCopy(a.Self, filepath.Join(share, "runner-up")); err != nil {
+	if linux {
+		guest, err := linuxGuest(runnerArch(), p.launch(a))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(share, "guest.py"), []byte(guest), 0o644); err != nil {
+			return err
+		}
+	} else if err := linkOrCopy(a.Self, filepath.Join(share, "runner-up")); err != nil {
+		// The guest uses this program for readings even when the fork guard is off.
 		return err
 	}
 	vm := CloneName(a.Place)
-	if err := waitForVMSlot(ctx, vm, a.BootTimeout, out); err != nil {
-		return err
+	if !linux {
+		if err := waitForVMSlot(ctx, vm, a.BootTimeout, out); err != nil {
+			return err
+		}
 	}
 	if b, err := tart(ctx, "clone", a.Image, vm); err != nil {
 		return fmt.Errorf("tart clone %s: %s", a.Image, FirstLine(string(b), err))
@@ -208,14 +276,14 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 	}
 	fmt.Fprintf(out, "runner-up agent: clone %s of %s is up\n", vm, a.Image)
 
-	// A kernel panic restarts the clone's macOS and ends the runner with it,
+	// A kernel panic restarts the clone's system and ends the runner with it,
 	// but its tart exec can go on waiting. So the job ends once the clone
 	// reads a new boot session, or the clone stops.
 	jobCtx, endJob := context.WithCancel(ctx)
 	defer endJob()
 	restarted := make(chan struct{})
 	go func() {
-		if WatchBootSession(jobCtx, func(c context.Context) string { return bootSession(c, vm) }, a.GuestCheck) {
+		if WatchBootSession(jobCtx, func(c context.Context) string { return bootSession(c, vm, linux) }, a.GuestCheck) {
 			close(restarted)
 			endJob()
 		}
@@ -227,7 +295,11 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 		case <-jobCtx.Done():
 		}
 	}()
-	cmd := exec.Command("tart", "exec", "-i", vm, "/bin/bash", "-c", tartScript(p.launch(a)), "runner-up", tartGuestShare, a.ToolCache)
+	script, guestShare := tartScript(p.launch(a)), tartGuestShare
+	if linux {
+		script, guestShare = tartLinuxScript(p.launch(a)), tartLinuxGuestShare
+	}
+	cmd := exec.Command("tart", "exec", "-i", vm, "/bin/bash", "-c", script, "runner-up", guestShare, a.ToolCache)
 	cmd.Stdin = strings.NewReader(jit + "\n")
 	cmd.Stdout, cmd.Stderr = out, out
 	// Once tart exec has ended, its output is not waited for.
@@ -238,7 +310,7 @@ func (p tartProvider) runJob(ctx context.Context, a *AgentRun, jit string, out i
 	waitOrStop(jobCtx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, 30*time.Second)
 	select {
 	case <-restarted:
-		return fmt.Errorf("the clone's macOS restarted during the job")
+		return fmt.Errorf("the clone's %s restarted during the job", map[bool]string{true: "Linux", false: "macOS"}[linux])
 	default:
 	}
 	select {
@@ -379,11 +451,16 @@ func waitForGuest(ctx context.Context, vm string, timeout time.Duration, vmDone 
 // whenever the clock is set, as a new clone's clock is soon after boot.
 var bootSessionUUID = regexp.MustCompile(`^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// bootSession reads the clone's boot session, or "" when it cannot.
-func bootSession(ctx context.Context, vm string) string {
+// bootSession reads the clone's boot session, or "" when it cannot. A Linux
+// kernel makes a new UUID at each boot too: its boot_id.
+func bootSession(ctx context.Context, vm string, linux bool) string {
 	c, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	b, err := exec.CommandContext(c, "tart", "exec", vm, "/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").Output()
+	read := []string{"/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"}
+	if linux {
+		read = []string{"/bin/cat", "/proc/sys/kernel/random/boot_id"}
+	}
+	b, err := exec.CommandContext(c, "tart", append([]string{"exec", vm}, read...)...).Output()
 	if now := strings.TrimSpace(string(b)); err == nil && bootSessionUUID.MatchString(now) {
 		return now
 	}

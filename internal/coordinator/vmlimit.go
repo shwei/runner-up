@@ -135,17 +135,23 @@ func readAtOnce[T any](ctx context.Context, due []config.Machine, budget time.Du
 	return got
 }
 
+// macOSClone says whether place p's clone is a macOS VM, which counts toward
+// the framework's limit: a tart place's, unless its guest is Linux.
+func macOSClone(p config.Place) bool {
+	return p.Provider == config.ProviderTart && p.Guest != config.GuestLinux
+}
+
 // vmLimitFull says why tart place p cannot start a clone now, or "" when it
 // can.
 func (v *snapshot) vmLimitFull(p config.Place) string {
 	s := v.s
-	if p.Provider != config.ProviderTart {
+	if !macOSClone(p) {
 		return ""
 	}
 	own := map[string]bool{agent.CloneName(p.ID): true}
 	clones := 0
 	for _, q := range s.Cfg.Machine(p.Machine).Places {
-		if q.Provider != config.ProviderTart || q.ID == p.ID || !v.place(q.ID).alive {
+		if !macOSClone(q) || q.ID == p.ID || !v.place(q.ID).alive {
 			continue
 		}
 		own[agent.CloneName(q.ID)] = true
