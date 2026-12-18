@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/runner-up/internal/config"
+	"github.com/kunchenguid/runner-up/internal/quote"
 )
 
 // tartProvider runs each job in a new tart clone of the place's image, deleted
@@ -109,11 +110,19 @@ exec ` + shellWord(tartGuest+"/runner-up") + ` agent measure -- ./run.sh
 // tartLinuxScript is tartScript for a Linux clone, run by bash as the guest
 // agent's user, which may use sudo without a password, as on the Cirrus Labs
 // images. It mounts the share if the image has not, waits for it, and unpacks
-// the Linux runner and the guest program, which holds the fork guard. Standard
-// input holds the registration; the script reads it last, just before the runner
-// starts, so no earlier command sees it. Its arguments are the share and the
-// tool cache.
+// the Linux runner and the guest program, which holds the fork guard. Then it
+// starts the runner in a unit of its own, not in the guest agent's (see
+// tartLinuxUnit). Standard input holds the registration; systemd-run hands it
+// to the unit's process as its input, and that process reads it last, just
+// before the runner starts, so no earlier command sees it. The script's
+// arguments are the share and the tool cache.
 func tartLinuxScript(l runnerLaunch) string {
+	l.Env = append(l.Env, tartLinuxOOMHookVar+"="+tartGuest+"/oom-report.sh")
+	var setenv strings.Builder
+	for _, kv := range l.Env {
+		name, _, _ := strings.Cut(kv, "=")
+		setenv.WriteString(` --setenv=` + name + `="$` + name + `"`)
+	}
 	return `set -eu
 share=$1
 if [ -n "${2:-}" ]; then export RUNNER_TOOL_CACHE="$2"; fi
@@ -132,13 +141,52 @@ rm -rf "$HOME/actions-runner" ` + shellWord(tartGuest) + `
 mkdir -p "$HOME/actions-runner" ` + shellWord(tartGuest) + `
 tar xzf "$share/runner.tar.gz" -C "$HOME/actions-runner"
 cp "$share/guest.py" ` + shellWord(tartGuest+"/guest.py") + `
-` + shellLaunch(l) + `/sbin/ldconfig -p 2>/dev/null | grep -q libicuuc || export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
-cd "$HOME/actions-runner"
-read -r ` + registrationVar + `
-export ` + registrationVar + `
-exec ./run.sh
+printf '%s' ` + quote.ShQuote(tartLinuxOOMReport) + ` > ` + shellWord(tartGuest+"/oom-report.sh") + `
+chmod 0755 ` + shellWord(tartGuest+"/oom-report.sh") + `
+` + shellLaunch(l) + `icu=
+/sbin/ldconfig -p 2>/dev/null | grep -q libicuuc || icu=--setenv=DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+if [ "$(id -u)" = 0 ]; then set --; else set -- sudo -n; fi
+exec "$@" systemd-run --quiet --pipe --wait --collect --unit=runner-up-job \
+  --property=User="$(id -un)" --property=OOMPolicy=continue --property=MemoryAccounting=yes \
+  --setenv=PATH="$PATH"` + setenv.String() + ` ${RUNNER_TOOL_CACHE:+--setenv=RUNNER_TOOL_CACHE="$RUNNER_TOOL_CACHE"} $icu \
+  /bin/bash -c ` + quote.ShQuote(tartLinuxUnit) + ` runner-up
 `
 }
+
+// tartLinuxUnit is what the runner's transient unit runs in a Linux clone. It
+// reads the registration from its input, last, and starts the runner with it
+// in registrationVar. It holds no "$": systemd expands variables in a unit's
+// command line, and the unit's user has the runner's home folder as "~".
+//
+// The unit exists so that the kernel's out-of-memory killer, which kills the
+// largest process of a job, ends that process and nothing else. In the guest
+// agent's own unit, systemd's default policy (OOMPolicy=stop) stopped the
+// whole unit once the kernel killed any process in it: the guest agent, the
+// runner and every job process went, tart exec lost its connection, and
+// GitHub saw a lost runner ten minutes later. In the runner's unit,
+// OOMPolicy=continue lets the runner report the failed step. Neither the unit's
+// settings nor its command line hold the registration.
+const tartLinuxUnit = "read -r " + registrationVar + " && export " + registrationVar + " && cd ~/actions-runner && exec ./run.sh"
+
+// tartLinuxOOMHookVar is the runner's job-completed hook.
+const tartLinuxOOMHookVar = "ACTIONS_RUNNER_HOOK_JOB_COMPLETED"
+
+// tartLinuxOOMReport is that hook. It runs in the runner's unit, so its
+// cgroup's memory.events holds the kernel's own count of processes the
+// out-of-memory killer ended there during the job: a clone runs one job. A
+// process that died of any other SIGKILL, or a step that failed or was
+// cancelled, is not counted, and the hook says nothing about it. The hook ends
+// well in every case, so it never fails a job.
+const tartLinuxOOMReport = `#!/bin/bash
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+n=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup${cg}/memory.events" 2>/dev/null)
+if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
+  mem=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)
+  if [ "$n" = 1 ]; then what="1 process"; else what="$n processes"; fi
+  echo "::warning title=Out of memory::The guest kernel's out-of-memory killer killed $what of this job (the runner's cgroup counts oom_kill=$n). The guest has ${mem} MiB of memory and no swap. A step that ended with exit code 137 was probably killed this way; give the place more memory (memoryMB in the setup file)."
+fi
+exit 0
+`
 
 func (tartProvider) shareDir(a *AgentRun) string { return filepath.Join(a.Dir(), "share") }
 

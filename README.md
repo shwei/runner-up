@@ -308,13 +308,17 @@ places use:
   the Mac (see [macOS images](#macos-images)). runner-up runs the tart you
   install and never bundles it; tart's license is its makers' (FSL-1.1).
   A tart place set to a Linux guest (`"guest": "linux"`, experimental) clones
-  a Linux ARM64 image instead. The image needs `python3`, `sudo` without a
-  password for its user, `mountpoint`, the tools its jobs use and tart's guest
-  agent. runner-up shares GitHub's Linux runner with the clone over virtiofs
-  (mounted at `/mnt/shared` when the image does not), starts it through
-  `tart exec` with the registration on its input, and decides fork pull
-  requests with its guest program. A Linux clone is no macOS VM, so it is
-  outside the two-VM limit and the agent reads no usage from it.
+  a Linux ARM64 image instead. The image needs `python3`, systemd
+  (`systemd-run`), `sudo` without a password for its user, `mountpoint`, the
+  tools its jobs use and tart's guest agent. runner-up shares GitHub's Linux
+  runner with the clone over virtiofs (mounted at `/mnt/shared` when the image
+  does not), starts it through `tart exec` in a systemd unit of its own with
+  the registration on its input, and decides fork pull requests with its
+  guest program. A job that runs the clone out of memory loses the process the
+  kernel kills, not the runner: the step fails and the runner reports it, and
+  the job's log ends with a warning that names the kernel's kills. A Linux
+  clone is no macOS VM, so it is outside the two-VM limit and the agent reads
+  no usage from it.
 - **Apple container places** (experimental; a Mac with Apple silicon): Apple's
   [container](https://github.com/apple/container) tool with its service
   started (`container system start`), and a Linux image built or pulled on the

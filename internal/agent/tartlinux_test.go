@@ -32,6 +32,7 @@ func linuxFakeTart() string {
 func newLinuxTartMac(t *testing.T) *mac {
 	m := newTartMac(t)
 	os.WriteFile(filepath.Join(m.dir, "bin", "tart"), []byte(linuxFakeTart()), 0o755)
+	writeLinuxGuestTools(t, filepath.Join(m.dir, "bin"))
 	return m
 }
 
@@ -168,6 +169,7 @@ func lossyFakeTart() string {
 func TestTartPlaceFailsWhenTheExecConnectionToTheGuestIsLost(t *testing.T) {
 	m := newTartMac(t)
 	os.WriteFile(filepath.Join(m.dir, "bin", "tart"), []byte(lossyFakeTart()), 0o755)
+	writeLinuxGuestTools(t, filepath.Join(m.dir, "bin"))
 	a := m.run("jit-lost", "--provider", "tart", "--place", "linux-lost", "--image", "ghcr.io/cirruslabs/ubuntu:latest", "--guest", "linux",
 		"--tart-network", "isolated", "--boot-timeout", "30", "--guest-check", "1")
 	vm := m.vm(CloneName("linux-lost"))
